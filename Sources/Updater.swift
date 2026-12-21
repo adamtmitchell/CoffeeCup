@@ -257,8 +257,32 @@ final class Updater: @unchecked Sendable { // state is only touched on the main 
         }
         do { try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path]) }
         catch { throw UpdateError.invalidApp("code signature is invalid") }
+        try requireSameSigner(app)
         Log.shared.write("Update \(update.version) downloaded and verified")
         return app
+    }
+
+    /// When this copy is signed with a certificate, the update must satisfy our own
+    /// designated requirement, i.e. be signed with the same certificate. Ad-hoc
+    /// builds have nothing stable to compare, so for them this check is skipped.
+    private func requireSameSigner(_ app: URL) throws {
+        var me: SecCode?, myStatic: SecStaticCode?, req: SecRequirement?, text: CFString?
+        guard SecCodeCopySelf([], &me) == errSecSuccess, let me,
+              SecCodeCopyStaticCode(me, [], &myStatic) == errSecSuccess, let myStatic,
+              SecCodeCopyDesignatedRequirement(myStatic, [], &req) == errSecSuccess, let req,
+              SecRequirementCopyString(req, [], &text) == errSecSuccess,
+              let text = text as String?, text.contains("certificate") else {
+            Log.shared.write("Running copy is ad hoc signed; skipping same-signer check")
+            return
+        }
+        var candidate: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(app as CFURL, [], &candidate) == errSecSuccess, let candidate else {
+            throw UpdateError.invalidApp("couldn't read the new app's signature")
+        }
+        let flags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSStrictValidate | kSecCSCheckNestedCode)
+        guard SecStaticCodeCheckValidity(candidate, flags, req) == errSecSuccess else {
+            throw UpdateError.invalidApp("it isn't signed with the same certificate as this copy")
+        }
     }
 
     /// Hands over to a small script that waits for us to quit, swaps the bundles
@@ -273,12 +297,15 @@ final class Updater: @unchecked Sendable { // state is only touched on the main 
         }
         let backup = current.deletingLastPathComponent()
             .appendingPathComponent(".\(current.lastPathComponent).previous-\(UUID().uuidString)")
+        // Launching straight after the old process exits can fail with -600 while
+        // macOS is still tearing it down, so pause and retry the relaunch.
         let script = """
+        relaunch() { sleep 1; for i in 1 2 3 4 5 6 7 8 9 10; do open "$2" && return; sleep 1; done; }
         while kill -0 "$1" 2>/dev/null; do sleep 0.2; done
-        mv "$2" "$4" || { open "$2"; exit 1; }
+        mv "$2" "$4" || { relaunch "$@"; exit 1; }
         if mv "$3" "$2"; then rm -rf "$4"; else mv "$4" "$2"; fi
         xattr -dr com.apple.quarantine "$2" 2>/dev/null
-        open "$2"
+        relaunch "$@"
         """
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")

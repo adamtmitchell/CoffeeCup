@@ -25,8 +25,16 @@ rm build/CoffeeCup-arm64 build/CoffeeCup-x86_64
 cp Info.plist "$APP/Contents/Info.plist"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 
-# Ad-hoc signature so Gatekeeper/SMAppService accept the locally built app.
-codesign --force --sign - "$APP"
+# Sign with a stable certificate so macOS keeps permissions (Location, Keychain)
+# across rebuilds and self-updates; an ad-hoc signature changes with every build.
+# The updater only accepts updates signed with the same certificate.
+SIGN_ID="${CODESIGN_IDENTITY:-AdamTM Code Signing}"
+if security find-certificate -c "$SIGN_ID" >/dev/null 2>&1; then
+  codesign --force --sign "$SIGN_ID" "$APP"
+else
+  echo "warning: signing identity '$SIGN_ID' not found; signing ad hoc (permissions reset on update)" >&2
+  codesign --force --sign - "$APP"
+fi
 echo "Built $APP ($(lipo -archs "$BIN"))"
 
 case "${1:-}" in
