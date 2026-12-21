@@ -17,7 +17,7 @@
 	<key>CFBundleShortVersionString</key>
 	<string>1.2</string>
 	<key>CFBundleVersion</key>
-	<string>6</string>
+	<string>7</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>© 2026 AdamTM · MIT Licence</string>
 	<key>NSLocationUsageDescription</key>
@@ -26,6 +26,10 @@
 	<string>CoffeeCup uses this only to read your Wi-Fi network name, so it can turn on automatically on networks you choose.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>CoffeeCup uses this only to read your Wi-Fi network name, so it can turn on automatically on networks you choose.</string>
+	<key>UpdateRepository</key>
+	<string>adamtmitchell/CoffeeCup</string>
+	<key>UpdateAssetName</key>
+	<string>CoffeeCup.zip</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
 	<key>LSUIElement</key>

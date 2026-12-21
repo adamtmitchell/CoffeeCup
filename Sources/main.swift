@@ -371,6 +371,7 @@ final class WiFiMonitor: NSObject, CWEventDelegate, CLLocationManagerDelegate {
         t.tolerance = 3
         RunLoop.main.add(t, forMode: .common)
         pollTimer = t
+        Log.shared.write("Location authorization at launch: \(location.authorizationStatus.rawValue)")
         if !trustedNetworks.isEmpty { requestAuthorization() }
         refresh()
     }
@@ -450,9 +451,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             engine.activate(for: nil)
         }
 
+        // After a self-update, come back in the state the user left it in.
+        if UserDefaults.standard.bool(forKey: "resumeActiveAfterUpdate") {
+            UserDefaults.standard.removeObject(forKey: "resumeActiveAfterUpdate")
+            if !engine.isActive { engine.activate(for: nil) }
+        }
+
         wifi.onNetworkChange = { [weak self] old, new in self?.networkChanged(from: old, to: new) }
         wifi.onAuthorizationChange = { [weak self] in self?.refreshIcon() }
         wifi.start()
+
+        Updater.shared.onChange = { [weak self] in self?.refreshIcon() }
+        Updater.shared.onWillRelaunch = { [weak self] in
+            guard let self else { return }
+            UserDefaults.standard.set(self.engine.isActive && self.engine.expiresAt == nil,
+                                      forKey: "resumeActiveAfterUpdate")
+        }
+        Updater.shared.start()
         refreshIcon()
     }
 
@@ -604,6 +619,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(item)
         }
 
+        if let update = Updater.shared.available, Updater.shared.state == .idle {
+            let install = NSMenuItem(title: "Install Update (\(update.version))…",
+                                     action: #selector(installUpdate), keyEquivalent: "")
+            install.target = self
+            menu.addItem(install)
+        }
+
         menu.addItem(.separator())
 
         let toggle = NSMenuItem(title: engine.isActive ? "Deactivate" : "Activate",
@@ -653,6 +675,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let about = NSMenuItem(title: "About CoffeeCup", action: #selector(showAbout), keyEquivalent: "")
         about.target = self
         menu.addItem(about)
+
+        let updater = Updater.shared
+        let checkTitle: String
+        switch updater.state {
+        case .idle: checkTitle = "Check for Updates… (version \(updater.currentVersion))"
+        case .checking: checkTitle = "Checking for Updates…"
+        case .installing: checkTitle = "Installing Update…"
+        }
+        let check = NSMenuItem(title: checkTitle, action: updater.state == .idle ? #selector(checkForUpdates) : nil,
+                               keyEquivalent: "")
+        check.target = self
+        menu.addItem(check)
+
+        let updatesItem = NSMenuItem(title: "Update Settings", action: nil, keyEquivalent: "")
+        let updatesMenu = NSMenu()
+        let autoCheck = NSMenuItem(title: "Check Automatically", action: #selector(toggleAutoCheck), keyEquivalent: "")
+        autoCheck.target = self
+        autoCheck.state = updater.autoCheck ? .on : .off
+        updatesMenu.addItem(autoCheck)
+        let autoInstall = NSMenuItem(title: "Install Automatically", action: #selector(toggleAutoInstall), keyEquivalent: "")
+        autoInstall.target = self
+        autoInstall.state = updater.autoInstall ? .on : .off
+        updatesMenu.addItem(autoInstall)
+        updatesItem.submenu = updatesMenu
+        menu.addItem(updatesItem)
 
         let logItem = NSMenuItem(title: "Show Log", action: #selector(showLog), keyEquivalent: "")
         logItem.target = self
@@ -805,6 +852,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.orderFrontStandardAboutPanel(options: [
             .credits: NSAttributedString(string: "Keeps your Mac awake, and checks every 20 seconds that it still is.\ngithub.com/adamtmitchell/CoffeeCup")
         ])
+    }
+
+    @objc private func checkForUpdates() {
+        Updater.shared.check(userInitiated: true)
+    }
+
+    @objc private func installUpdate() {
+        Updater.shared.installAvailable()
+    }
+
+    @objc private func toggleAutoCheck() {
+        Updater.shared.autoCheck.toggle()
+    }
+
+    @objc private func toggleAutoInstall() {
+        Updater.shared.autoInstall.toggle()
     }
 
     @objc private func showLog() {

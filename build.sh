@@ -17,7 +17,7 @@ for arch in arm64 x86_64; do
     -target "$arch-apple-macos13.0" \
     -framework AppKit -framework IOKit -framework ServiceManagement -framework CoreWLAN -framework CoreLocation \
     -o "build/CoffeeCup-$arch" \
-    Sources/main.swift
+    Sources/*.swift
 done
 lipo -create -output "$BIN" build/CoffeeCup-arm64 build/CoffeeCup-x86_64
 rm build/CoffeeCup-arm64 build/CoffeeCup-x86_64
