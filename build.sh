@@ -15,7 +15,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 for arch in arm64 x86_64; do
   swiftc -O \
     -target "$arch-apple-macos13.0" \
-    -framework AppKit -framework IOKit -framework ServiceManagement \
+    -framework AppKit -framework IOKit -framework ServiceManagement -framework CoreWLAN -framework CoreLocation \
     -o "build/CoffeeCup-$arch" \
     Sources/main.swift
 done

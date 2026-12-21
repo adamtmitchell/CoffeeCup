@@ -16,6 +16,8 @@ import AppKit
 import IOKit.pwr_mgt
 import ServiceManagement
 import UserNotifications
+import CoreWLAN
+import CoreLocation
 
 // MARK: - Logging
 
@@ -320,11 +322,102 @@ final class AwakeEngine {
     }
 }
 
+// MARK: - Wi-Fi
+
+/// Tracks the current Wi-Fi network name and the list of networks that should
+/// turn CoffeeCup on. macOS only reveals network names to apps that have
+/// Location Services permission, so without it `currentSSID` stays nil.
+final class WiFiMonitor: NSObject, CWEventDelegate, CLLocationManagerDelegate {
+    private let client = CWWiFiClient.shared()
+    private let location = CLLocationManager()
+    private var pollTimer: Timer?
+
+    private(set) var currentSSID: String?
+    /// Called on the main thread with the previous and new network names.
+    var onNetworkChange: ((String?, String?) -> Void)?
+    var onAuthorizationChange: (() -> Void)?
+
+    var trustedNetworks: [String] {
+        get { UserDefaults.standard.stringArray(forKey: "trustedNetworks") ?? [] }
+        set { UserDefaults.standard.set(newValue, forKey: "trustedNetworks") }
+    }
+
+    var isAuthorized: Bool {
+        let s = location.authorizationStatus
+        return s == .authorizedAlways
+    }
+
+    var isDenied: Bool {
+        let s = location.authorizationStatus
+        return s == .denied || s == .restricted
+    }
+
+    func isTrusted(_ ssid: String?) -> Bool {
+        guard let ssid else { return false }
+        return trustedNetworks.contains(ssid)
+    }
+
+    func start() {
+        location.delegate = self
+        client.delegate = self
+        do {
+            try client.startMonitoringEvent(with: .ssidDidChange)
+            try client.startMonitoringEvent(with: .linkDidChange)
+        } catch {
+            Log.shared.write("Wi-Fi event monitoring unavailable: \(error.localizedDescription)")
+        }
+        // Belt and braces: Wi-Fi events aren't always delivered (e.g. across sleep).
+        let t = Timer(timeInterval: 15, repeats: true) { [weak self] _ in self?.refresh() }
+        t.tolerance = 3
+        RunLoop.main.add(t, forMode: .common)
+        pollTimer = t
+        if !trustedNetworks.isEmpty { requestAuthorization() }
+        refresh()
+    }
+
+    func requestAuthorization() {
+        if location.authorizationStatus == .notDetermined {
+            location.requestAlwaysAuthorization()
+        }
+    }
+
+    func refresh() {
+        let ssid = isAuthorized ? client.interface()?.ssid() : nil
+        guard ssid != currentSSID else { return }
+        let old = currentSSID
+        currentSSID = ssid
+        Log.shared.write("Wi-Fi: \(old ?? "none") → \(ssid ?? "none")")
+        onNetworkChange?(old, ssid)
+    }
+
+    // CWEventDelegate callbacks arrive on a background queue.
+    func ssidDidChangeForWiFiInterface(withName interfaceName: String) {
+        DispatchQueue.main.async { self.refresh() }
+    }
+
+    func linkDidChangeForWiFiInterface(withName interfaceName: String) {
+        DispatchQueue.main.async { self.refresh() }
+    }
+
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        Log.shared.write("Location authorization: \(manager.authorizationStatus.rawValue)")
+        refresh()
+        onAuthorizationChange?()
+    }
+}
+
 // MARK: - Menu bar UI
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let engine = AwakeEngine()
+    private let wifi = WiFiMonitor()
     private var statusItem: NSStatusItem!
+    /// The trusted network that turned CoffeeCup on; nil when it was turned on by hand.
+    private var autoNetwork: String?
+    private var pendingAutoOff: DispatchWorkItem?
+    /// How long to wait after leaving a trusted network before turning off, so a
+    /// brief drop (roaming between access points, waking from sleep) doesn't flip it.
+    private let autoOffGrace: TimeInterval = 60
 
     private let durations: [(String, TimeInterval?)] = [
         ("Indefinitely", nil),
@@ -344,7 +437,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
         engine.onChange = { [weak self] in self?.refreshIcon() }
-        engine.onExpire = {
+        engine.onExpire = { [weak self] in
+            self?.clearAutoState()
             Notifier.shared.post("CoffeeCup timer ended", "Your Mac can sleep normally again.")
         }
         Notifier.shared.setUp()
@@ -355,6 +449,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if UserDefaults.standard.object(forKey: "activateOnLaunch") as? Bool ?? true {
             engine.activate(for: nil)
         }
+
+        wifi.onNetworkChange = { [weak self] old, new in self?.networkChanged(from: old, to: new) }
+        wifi.onAuthorizationChange = { [weak self] in self?.refreshIcon() }
+        wifi.start()
         refreshIcon()
     }
 
@@ -399,8 +497,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    // MARK: Wi-Fi auto-activation
+
+    private func networkChanged(from old: String?, to new: String?) {
+        if let new, wifi.isTrusted(new) {
+            pendingAutoOff?.cancel()
+            pendingAutoOff = nil
+            if autoNetwork != nil {
+                autoNetwork = new // moved between trusted networks: stay on
+                refreshIcon()
+                return
+            }
+            // Already on by hand (or from launch): leave it alone.
+            guard !engine.isActive else { return }
+            engine.activate(for: nil)
+            autoNetwork = new
+            refreshIcon()
+            Notifier.shared.post("CoffeeCup is on", "Connected to “\(new)”. Your Mac will stay awake while you're on this network.")
+        } else if let network = autoNetwork, pendingAutoOff == nil {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.pendingAutoOff = nil
+                guard self.autoNetwork != nil, !self.wifi.isTrusted(self.wifi.currentSSID) else { return }
+                Log.shared.write("Left trusted network \(network); turning off")
+                self.autoNetwork = nil
+                self.engine.deactivate()
+                Notifier.shared.post("CoffeeCup is off", "Left “\(network)”. Your Mac can sleep normally again.")
+            }
+            pendingAutoOff = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + autoOffGrace, execute: work)
+        }
+    }
+
+    /// Any manual on/off or timer takes over from Wi-Fi-based activation.
+    private func clearAutoState() {
+        autoNetwork = nil
+        pendingAutoOff?.cancel()
+        pendingAutoOff = nil
+    }
+
     // Launch-time activation and quitting stay silent; only user actions notify.
     private func activate(for duration: TimeInterval?, label: String) {
+        clearAutoState()
         engine.activate(for: duration)
         if let duration {
             let f = DateFormatter()
@@ -413,6 +551,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func deactivate() {
+        clearAutoState()
         engine.deactivate()
         Notifier.shared.post("CoffeeCup is off", "Your Mac can sleep normally again.")
     }
@@ -439,6 +578,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let e = engine.expiresAt {
             let mins = max(0, Int(e.timeIntervalSinceNow / 60))
             s += mins >= 60 ? " — \(mins / 60)h \(mins % 60)m left" : " — \(mins)m left"
+        } else if let autoNetwork {
+            s += " — on “\(autoNetwork)”"
         } else {
             s += " — indefinitely"
         }
@@ -480,6 +621,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         durationItem.submenu = sub
         menu.addItem(durationItem)
+        menu.addItem(wifiMenuItem())
 
         menu.addItem(.separator())
 
@@ -520,6 +662,103 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         quit.target = self
         menu.addItem(quit)
         return menu
+    }
+
+    private func wifiMenuItem() -> NSMenuItem {
+        let item = NSMenuItem(title: "Auto-Activate on Wi-Fi", action: nil, keyEquivalent: "")
+        let sub = NSMenu()
+
+        if !wifi.isAuthorized {
+            let allow = NSMenuItem(title: wifi.isDenied ? "Allow Location Access in System Settings…" : "Allow Location Access…",
+                                   action: #selector(allowLocation), keyEquivalent: "")
+            allow.target = self
+            sub.addItem(allow)
+            let note = NSMenuItem(title: "macOS only shares Wi-Fi names with apps allowed Location access",
+                                  action: nil, keyEquivalent: "")
+            note.isEnabled = false
+            sub.addItem(note)
+            sub.addItem(.separator())
+        }
+
+        if let ssid = wifi.currentSSID, !wifi.isTrusted(ssid) {
+            let add = NSMenuItem(title: "Add “\(ssid)”", action: #selector(addCurrentNetwork), keyEquivalent: "")
+            add.target = self
+            sub.addItem(add)
+        }
+        let byName = NSMenuItem(title: "Add Network by Name…", action: #selector(addNetworkByName), keyEquivalent: "")
+        byName.target = self
+        sub.addItem(byName)
+
+        let networks = wifi.trustedNetworks
+        if !networks.isEmpty {
+            sub.addItem(.separator())
+            let header = NSMenuItem(title: "Turns on at (click to remove):", action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            sub.addItem(header)
+            for (i, name) in networks.enumerated() {
+                let n = NSMenuItem(title: name, action: #selector(removeNetwork(_:)), keyEquivalent: "")
+                n.target = self
+                n.tag = i
+                n.state = name == wifi.currentSSID ? .on : .off // tick = connected now
+                sub.addItem(n)
+            }
+        }
+
+        item.submenu = sub
+        return item
+    }
+
+    @objc private func allowLocation() {
+        if wifi.isDenied {
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices") {
+                NSWorkspace.shared.open(url)
+            }
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+            wifi.requestAuthorization()
+        }
+    }
+
+    @objc private func addCurrentNetwork() {
+        guard let ssid = wifi.currentSSID else { return }
+        addTrustedNetwork(ssid)
+    }
+
+    @objc private func addNetworkByName() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Add Wi-Fi Network"
+        alert.informativeText = "CoffeeCup will turn on whenever you join this network. Names are case-sensitive."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        field.placeholderString = "Network name"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Add")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        addTrustedNetwork(name)
+    }
+
+    private func addTrustedNetwork(_ name: String) {
+        if !wifi.trustedNetworks.contains(name) {
+            wifi.trustedNetworks.append(name)
+            Log.shared.write("Added trusted network \(name)")
+        }
+        wifi.requestAuthorization()
+        // If we're on it right now, act as though we just joined.
+        if name == wifi.currentSSID { networkChanged(from: nil, to: name) }
+    }
+
+    @objc private func removeNetwork(_ sender: NSMenuItem) {
+        var networks = wifi.trustedNetworks
+        guard networks.indices.contains(sender.tag) else { return }
+        let name = networks.remove(at: sender.tag)
+        wifi.trustedNetworks = networks
+        Log.shared.write("Removed trusted network \(name)")
+        // If this network turned CoffeeCup on, it stays on until turned off by hand.
+        if autoNetwork == name { clearAutoState(); refreshIcon() }
     }
 
     @objc private func toggle() {
